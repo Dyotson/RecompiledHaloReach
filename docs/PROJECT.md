@@ -434,6 +434,42 @@ Check exact param names in `endpoints.json` before calling.
   clean in two 60 fps runs, and gameplay after the flight works. New tools:
   `REACH_CINEREC` (per-frame records of thread-global blocks and cinematic objects,
   `src/debug/sync_diff.cpp`) and `tools/cinerec.py`. Details: `docs/rendering.md`.
+- 2026-11-27: **Campaign start from the title screen: the black screen that lasted minutes.**
+  After START SOLO CAMPAIGN or RESUME SOLO CAMPAIGN on the title screen and a difficulty, the
+  screen went black and the level started a minute to more than 7 minutes later in most runs, at
+  random, at 30 and at 60 fps, although the map was ready 2.6 s after the button (4.5 s at
+  frame_rate 30). The cause is in the game's own code. The pre-game state of the network life
+  cycle (`sub_8227CDA8`) asks the loading screen once per update whether it has gone
+  (`sub_82239540`). While the screen is still in the 3 s delay before it shows, that question
+  cancels it and answers 0; the next call would answer 1. But after a title-screen start the
+  render thread drives the screen, and its next frame (`sub_820BB038`, 1.7 ms later) begins it
+  again without looking at the "dismissed" flag. The two threads undid each other on every frame
+  until a render frame was dropped or late (about one frame in 15000; debuggers and tracing made
+  that far more likely). Nothing is mistranslated and no hook was involved. Only those two
+  title-screen items set the byte that lets the render thread begin the screen (`sub_827BB908`,
+  `sub_8279CB28`), so starts from a lobby (campaign, multiplayer, co-op, System Link) were not
+  affected. `src/hooks/loading_screen.cpp` asks the question a second time in the same update
+  once it has cancelled another thread's screen in 2 polls in a row, the way the game's other two
+  callers ask (the startup thread, the map load loop). It writes no guest memory, never cuts
+  short a screen that is showing, and leaves a screen that the main thread began itself alone.
+  `REACH_LOADING_RECHECK=0` turns it off, `=N` changes the count, a negative value only logs; log
+  lines start with `loading_screen:`. The state machine and the addresses are in that file's
+  header.
+  Measured on Linux (RTX 5070), button to level launch, nothing touching the game after the
+  press: 3.26-3.37 s in 13 of 13 title-screen starts at 60 fps, with the first picture of the
+  opening cinematic at 8.45 s (an outside screen recording, 3 of 3); 5.19-5.26 s in 4 of 4 at
+  30 fps. With `=0`: no launch, 4 of 4 (watched for 40-100 s). With `=300`: 8.2 s, so the hook is
+  what lets the start through. In one process: repeat title starts (2.6 s), RESUME from the title
+  (2.8 s) and from the Campaign lobby, a Campaign lobby start and a Custom Game start (6.7 s with
+  the lobby countdown, hook idle), a title start right after a Custom Game, Y-skip into the next
+  mission, Revert to Last Save, and B during the menu fade (back to the title) all work, with the
+  same error lines as before. At 30 fps the map is ready only about 0.4 s before the screen would
+  show, so a slower machine takes the game's own visible path (the dots for 6 s, then the level
+  about 12-13 s after the button); by the listings that path passes by itself, and the hook would
+  catch a loop there too, but it has not been seen in this build. Not run: co-op, System Link,
+  split screen, Firefight, Forge, Theater (by the listings the hook only watches there).
+</content>
+</invoke>
 
 ## Debugging recipes
 
