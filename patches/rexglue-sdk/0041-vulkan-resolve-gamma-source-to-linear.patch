@@ -1,0 +1,230 @@
+--- a/include/rex/graphics/xenos.h
++++ b/include/rex/graphics/xenos.h
+@@ -570,7 +570,10 @@
+                                                      ColorFormat color_format) {
+   switch (render_target_format) {
+     case ColorRenderTargetFormat::k_8_8_8_8:
+-    // Shaders fetch data copied from k_8_8_8_8_GAMMA with TextureSign::kGamma.
++    // A resolve of a k_8_8_8_8_GAMMA source gives its destination linear colors
++    // (Xenia Canary 2ddc5ef). The Vulkan host render target dump writes them
++    // linear for such resolves (patch 0041, vulkan_resolve_gamma_to_linear), so
++    // the copy stays bitwise there; FSI and D3D12 still copy the gamma bits.
+     case ColorRenderTargetFormat::k_8_8_8_8_GAMMA:
+       // TODO(Triang3l): Investigate k_8_8_8_8_A.
+       return color_format == ColorFormat::k_8_8_8_8 || color_format == ColorFormat::k_8_8_8_8_A ||
+--- a/include/rex/graphics/vulkan/render_target_cache.h
++++ b/include/rex/graphics/vulkan/render_target_cache.h
+@@ -641,6 +641,9 @@
+     struct {
+       xenos::MsaaSamples msaa_samples : 2;
+       uint32_t resource_format : 4;
++      // The dump is for a resolve whose source format is k_8_8_8_8_GAMMA: 8-bit
++      // colors are written as linear values, not as PWL gamma bits.
++      uint32_t gamma_to_linear : 1;
+       // Last bit because this affects the pipeline - after sorting, only change
+       // it at most once. Depth buffers have an additional stencil SRV.
+       uint32_t is_depth : 1;
+@@ -808,8 +811,11 @@
+ 
+   // Writes contents of host render targets within rectangles from
+   // ResolveInfo::GetCopyEdramTileSpan to edram_buffer_.
++  // gamma_source_to_linear: the resolve's source format is k_8_8_8_8_GAMMA, so
++  // 8-bit color render targets are dumped as linear values (see the cvar
++  // vulkan_resolve_gamma_to_linear).
+   bool DumpRenderTargets(uint32_t dump_base, uint32_t dump_row_length_used, uint32_t dump_rows,
+-                         uint32_t dump_pitch);
++                         uint32_t dump_pitch, bool gamma_source_to_linear);
+ 
+   bool gamma_render_target_as_unorm16_ = false;
+ 
+--- a/src/graphics/vulkan/render_target_cache.cpp
++++ b/src/graphics/vulkan/render_target_cache.cpp
+@@ -41,6 +41,15 @@
+                       "Vulkan render target implementation path")
+     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+ 
++REXCVAR_DEFINE_BOOL(vulkan_resolve_gamma_to_linear, true, "GPU/Vulkan",
++                    "Resolves whose source format is k_8_8_8_8_GAMMA give their destination "
++                    "linear colors, as the Xenos does (Xenia Canary 2ddc5ef). Off: the PWL gamma "
++                    "bits are copied, and every resolve-and-sample pass brightens the image once "
++                    "more. Host render target path only (the FSI path and D3D12 still copy "
++                    "the gamma bits)")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++
+ // DEFINE_string(
+ //     render_target_path_vulkan, "",
+ //     "Render target emulation path to use on Vulkan.\n"
+@@ -64,6 +73,24 @@
+ 
+ namespace rex::graphics::vulkan {
+ 
++namespace {
++// Patch 0041: whether a resolve feeds its destination linear colors from 8-bit
++// gamma data, and which dumped render targets that concerns.
++bool ResolveSourceIsGammaToLinear(const draw_util::ResolveInfo& resolve_info) {
++  return REXCVAR_GET(vulkan_resolve_gamma_to_linear) && !resolve_info.IsCopyingDepth() &&
++         xenos::ColorRenderTargetFormat(resolve_info.color_edram_info.format) ==
++             xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA;
++}
++bool DumpsGammaToLinear(bool is_depth, uint32_t resource_format, bool gamma_source_to_linear) {
++  if (!gamma_source_to_linear || is_depth) {
++    return false;
++  }
++  auto format = xenos::ColorRenderTargetFormat(resource_format);
++  return format == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA ||
++         format == xenos::ColorRenderTargetFormat::k_8_8_8_8;
++}
++}  // namespace
++
+ // Generated with `xb buildshaders`.
+ namespace shaders {
+ #include "../shaders/vulkan_spirv/host_depth_store_1xmsaa_cs.h"
+@@ -1181,7 +1208,8 @@
+           uint32_t dump_rows;
+           uint32_t dump_pitch;
+           resolve_info.GetCopyEdramTileSpan(dump_base, dump_row_length_used, dump_rows, dump_pitch);
+-          if (!DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch)) {
++          if (!DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch,
++                                 ResolveSourceIsGammaToLinear(resolve_info))) {
+             REXGPU_ERROR("VulkanRenderTargetCache: Failed to dump host render targets for resolve");
+             return false;
+           }
+@@ -5728,6 +5756,52 @@
+   spv::Id const_float_1 = builder.makeFloatConstant(1.0f);
+   spv::Id const_float_minus_1 = builder.makeFloatConstant(-1.0f);
+   spv::Id const_float_32767 = builder.makeFloatConstant(32767.0f);
++  // Xenos PWL gamma to linear (as in the transfer shaders), for dumps that feed
++  // a gamma-source resolve (patch 0041).
++  auto PWLGammaToLinear = [&](spv::Id gamma, bool gamma_pre_saturated) -> spv::Id {
++    spv::Id type_bool_local = builder.makeBoolType();
++    if (!gamma_pre_saturated) {
++      gamma = builder.createTriBuiltinCall(type_float, ext_inst_glsl_std_450, GLSLstd450NClamp,
++                                           gamma, const_float_0, const_float_1);
++    }
++    spv::Id is_piece_at_least_3 =
++        builder.createBinOp(spv::OpFOrdGreaterThanEqual, type_bool_local, gamma,
++                            builder.makeFloatConstant(192.0f / 255.0f));
++    spv::Id scale_3_or_2 = builder.createTriOp(spv::OpSelect, type_float, is_piece_at_least_3,
++                                               builder.makeFloatConstant(8.0f / 1024.0f),
++                                               builder.makeFloatConstant(4.0f / 1024.0f));
++    spv::Id offset_3_or_2 = builder.createTriOp(spv::OpSelect, type_float, is_piece_at_least_3,
++                                                builder.makeFloatConstant(-1024.0f),
++                                                builder.makeFloatConstant(-256.0f));
++    spv::Id is_piece_at_least_1 =
++        builder.createBinOp(spv::OpFOrdGreaterThanEqual, type_bool_local, gamma,
++                            builder.makeFloatConstant(64.0f / 255.0f));
++    spv::Id scale_1_or_0 = builder.createTriOp(spv::OpSelect, type_float, is_piece_at_least_1,
++                                               builder.makeFloatConstant(2.0f / 1024.0f),
++                                               builder.makeFloatConstant(1.0f / 1024.0f));
++    spv::Id offset_1_or_0 = builder.createTriOp(spv::OpSelect, type_float, is_piece_at_least_1,
++                                                builder.makeFloatConstant(-64.0f), const_float_0);
++    spv::Id is_piece_at_least_2 =
++        builder.createBinOp(spv::OpFOrdGreaterThanEqual, type_bool_local, gamma,
++                            builder.makeFloatConstant(96.0f / 255.0f));
++    spv::Id scale = builder.createTriOp(spv::OpSelect, type_float, is_piece_at_least_2,
++                                        scale_3_or_2, scale_1_or_0);
++    spv::Id offset = builder.createTriOp(spv::OpSelect, type_float, is_piece_at_least_2,
++                                         offset_3_or_2, offset_1_or_0);
++    spv::Id linear = builder.createBinOp(
++        spv::OpFAdd, type_float,
++        builder.createBinOp(spv::OpFMul, type_float,
++                            builder.createBinOp(spv::OpFMul, type_float, gamma,
++                                                builder.makeFloatConstant(255.0f * 1024.0f)),
++                            scale),
++        offset);
++    linear = builder.createBinOp(spv::OpFAdd, type_float, linear,
++                                 builder.createUnaryBuiltinCall(
++                                     type_float, ext_inst_glsl_std_450, GLSLstd450Trunc,
++                                     builder.createBinOp(spv::OpFMul, type_float, linear, scale)));
++    return builder.createBinOp(spv::OpFMul, type_float, linear,
++                               builder.makeFloatConstant(1.0f / 1023.0f));
++  };
+   auto LinearToPWLGamma = [&](spv::Id linear, bool linear_pre_saturated) -> spv::Id {
+     if (!linear_pre_saturated) {
+       linear = builder.createTriBuiltinCall(type_float, ext_inst_glsl_std_450, GLSLstd450NClamp,
+@@ -5829,7 +5903,7 @@
+   } else {
+     switch (key.GetColorFormat()) {
+       case xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA: {
+-        if (gamma_render_target_as_unorm16_) {
++        if (gamma_render_target_as_unorm16_ && !key.gamma_to_linear) {
+           // 8_8_8_8_GAMMA is represented by linear stored in
+           // R16G16B16A16_UNORM.
+           id_vector_temp.clear();
+@@ -5843,10 +5917,19 @@
+       case xenos::ColorRenderTargetFormat::k_8_8_8_8: {
+         spv::Id unorm_round_offset = builder.makeFloatConstant(0.5f);
+         spv::Id unorm_scale = builder.makeFloatConstant(255.0f);
++        // For a gamma-source resolve (patch 0041), gamma render targets kept as
++        // linear UNORM16 are dumped as they are, and PWL gamma bits (8-bit gamma
++        // render targets, or 8_8_8_8 data resolved as gamma) are decoded.
++        bool dump_decode_gamma =
++            key.gamma_to_linear &&
++            !(key.GetColorFormat() == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA &&
++              gamma_render_target_as_unorm16_);
+         spv::Id color_0 = builder.createCompositeExtract(source_vec4, type_float, 0);
+         if (key.GetColorFormat() == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA &&
+-            gamma_render_target_as_unorm16_) {
++            gamma_render_target_as_unorm16_ && !key.gamma_to_linear) {
+           color_0 = id_vector_temp[0];
++        } else if (dump_decode_gamma) {
++          color_0 = PWLGammaToLinear(color_0, true);
+         }
+         packed[0] = builder.createUnaryOp(
+             spv::OpConvertFToU, type_uint,
+@@ -5857,8 +5940,10 @@
+         for (uint32_t i = 1; i < 4; ++i) {
+           spv::Id color_i = builder.createCompositeExtract(source_vec4, type_float, i);
+           if (key.GetColorFormat() == xenos::ColorRenderTargetFormat::k_8_8_8_8_GAMMA &&
+-              gamma_render_target_as_unorm16_ && i < 3) {
++              gamma_render_target_as_unorm16_ && !key.gamma_to_linear && i < 3) {
+             color_i = id_vector_temp[i];
++          } else if (dump_decode_gamma && i < 3) {
++            color_i = PWLGammaToLinear(color_i, true);
+           }
+           packed[0] = builder.createQuadOp(
+               spv::OpBitFieldInsert, type_uint, packed[0],
+@@ -6027,6 +6112,7 @@
+   ++direct_resolve_attempt_count_;
+   (void)copy_shader;
+   (void)draw_resolution_scaled;
++  const bool gamma_source_to_linear = ResolveSourceIsGammaToLinear(resolve_info);
+   if (direct_resolve_pipeline_layout_color_ == VK_NULL_HANDLE ||
+       direct_resolve_pipeline_layout_depth_ == VK_NULL_HANDLE) {
+     return false;
+@@ -6051,6 +6137,9 @@
+     DumpPipelineKey dump_pipeline_key;
+     dump_pipeline_key.msaa_samples = render_target->key().msaa_samples;
+     dump_pipeline_key.resource_format = render_target->key().resource_format;
++    dump_pipeline_key.gamma_to_linear =
++        DumpsGammaToLinear(render_target->key().is_depth, render_target->key().resource_format,
++                           gamma_source_to_linear);
+     dump_pipeline_key.is_depth = render_target->key().is_depth;
+     if (GetDumpPipeline(dump_pipeline_key) == VK_NULL_HANDLE) {
+       return false;
+@@ -6066,11 +6155,13 @@
+ 
+   // Dedicated direct resolve dispatches are staged behind the same preflight;
+   // keep using the existing dump path until source-image direct shaders land.
+-  return DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch);
++  return DumpRenderTargets(dump_base, dump_row_length_used, dump_rows, dump_pitch,
++                           gamma_source_to_linear);
+ }
+ 
+ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dump_row_length_used,
+-                                                uint32_t dump_rows, uint32_t dump_pitch) {
++                                                uint32_t dump_rows, uint32_t dump_pitch,
++                                                bool gamma_source_to_linear) {
+   assert_true(GetPath() == Path::kHostRenderTargets);
+ 
+   GetResolveCopyRectanglesToDump(dump_base, dump_row_length_used, dump_rows, dump_pitch,
+@@ -6107,6 +6198,8 @@
+     DumpPipelineKey pipeline_key;
+     pipeline_key.msaa_samples = rt_key.msaa_samples;
+     pipeline_key.resource_format = rt_key.resource_format;
++    pipeline_key.gamma_to_linear =
++        DumpsGammaToLinear(rt_key.is_depth, rt_key.resource_format, gamma_source_to_linear);
+     pipeline_key.is_depth = rt_key.is_depth;
+     dump_invocations_.emplace_back(rectangle, pipeline_key);
+   }

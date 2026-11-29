@@ -45,6 +45,7 @@ Xenia Canary `82d0cd1f4`, the build we use as the reference.
 | 0037 | Video mode (runtime) | The guest refresh rate (`video_mode_refresh_rate`, its range and `VdQueryVideoMode`'s clamp) may go up to 480 Hz instead of 240 (Forza Horizon's patch 0037, the same file) | `frame_rate = 144` needs a 288 Hz guest vblank: Reach draws a frame every 2 vblanks and ticks at half the refresh rate (`docs/framerate.md`). Without it the SDK clamps 288 to 240 Hz and the game runs 120 fps |
 | 0038 | Vulkan submission | The deferred command buffer was replayed into the Vulkan command buffer and submitted on the GPU command processor thread at every submission (11% of that thread in a Forza race, mostly driver time). A "Vulkan Submission" thread does it now; fences are only waited for once their submission is in the queue, and the guest output refresh waits for its submission before handing the image to the presenter (`vulkan_threaded_submission`, on) | GPU emulation time |
 | 0039 | Shared memory | `clear_memory_page_state` defaulted to on (Xenia: off, a fix for Team Ninja games): after every frame, every page the CPU had written and the GPU read was marked invalid and uploaded again, written or not (2 GB a second of copies on the command processor thread in a Forza race). Pages the CPU writes are caught by the write watches (file reads into guest memory fire them too); `--clear_memory_page_state=true` brings the old behaviour back | GPU emulation time |
+| 0041 | Vulkan resolve | On the host render target path a resolve copies what the dump of the render targets wrote into the EDRAM buffer. For `k_8_8_8_8_GAMMA` targets (kept as linear UNORM16) the dump re-encoded PWL gamma, so the resolve's destination got gamma bits where the Xenos gives it linear colors (Xenia Canary 2ddc5ef: a resolve whose source is gamma always decodes). Every resolve-and-sample pass of a gamma target brightened the picture by one more PWL encode. Dumps for a resolve whose source format is gamma now write linear values (8-bit PWL data is decoded); `--vulkan_resolve_gamma_to_linear=false` brings the old behaviour back | a white haze for about 0.2 s whenever the pause menu opens or closes (the captured frame goes through three such passes). **Fixed.** |
 
 The former `experimental/0014` (tessellated triangle strips/fans as lists) is now 0035. It hung the
 GPU, most likely because of the binding fixed by 0034: with 0034 the same draws run fine.
@@ -146,6 +147,59 @@ Open GPU issues in the campaign (Winter Contingency):
 - The SDK's D3D12 backend needs the same midpoint decode (Xenia has it in
   `d3d12_render_target_cache.cc`) before Windows builds, and its DXBC translator the W = 0
   handling of 0021.
+
+## White flash when the pause menu opens and closes (fixed by 0041)
+
+When the pause menu opened or closed, in the campaign and in Firefight, the picture faded
+through a bright white haze for about 0.2 s instead of fading straight to the menu or back to
+the game. Builds from before the project's recent patches flash the same, and it does not depend
+on resolve or memexport readback (none, fast, full).
+
+What the game does: it shows a captured copy of the finished frame, HUD included, cross-faded
+with the menu. Guest frame dumps of the closing fade (`REACH_FRAMEDUMP_BURST`, readback on)
+show the paused frame washed out for 4 frames; fitting them against the paused frame, each is
+the paused frame after exactly three more Xenos PWL gamma encodes (mean absolute error 2 of
+255, against 28 for two encodes and 14 for four). So the copy went through three gamma
+resolve-and-sample passes, and each one encoded the colors once more.
+
+The cause: on the host render target path the SDK dumps the render targets covering a resolve
+into the EDRAM buffer and the resolve copies from there. A `k_8_8_8_8_GAMMA` target is kept as
+linear R16G16B16A16_UNORM, and its dump re-encoded PWL gamma to recreate the EDRAM bits; the
+resolve then copied those bits (bitwise for a `k_8_8_8_8` destination). On the Xenos, a resolve
+whose source is gamma gives its destination linear values: Xenia Canary changed its resolves to
+that in 2ddc5ef ("gamma sources seen by resolve are always being decoded, keyed only on the
+source format"). 0041 does it in the dump: for a resolve whose source format
+(`RB_COLOR_INFO` of `copy_src_select`) is gamma, a dump-pipeline key bit makes the dump write
+gamma targets' linear values as they are and decode PWL bits (8-bit gamma storage,
+`gamma_render_target_as_unorm16 = false`, or `k_8_8_8_8` data resolved as gamma) to linear.
+Every resolve shader then sees linear values, so the decode comes before MSAA averaging and the
+exponent bias, as in Canary. Other resolves and the dumps for them are unchanged.
+
+Results (Linux, RTX 5070): pause menu in the campaign, guest frame dumps: opening 91 -> 76 ->
+63 -> 53 -> 46 -> 44 and closing 44 -> 55 -> 85 -> 95 -> 96 (mean brightness, no wash; before:
+179 139 106 81 63 58 and 196 224 226 227). Recorded from the screen as played (no readback): no
+bright frames, where the same run with `--vulkan_resolve_gamma_to_linear=false` has all four
+flashes back. A normal gameplay frame at the same moment has the same mean brightness with and
+without 0041 (38.8 / 38.9), and the campaign intro's bursts match apart from the cinematic's own
+white fades caught at different moments. The menu's background is darker than before (44
+against 58): it is a blurred copy of the frame through the same passes.
+
+A read-only review (three reviewers and a check of each finding against the code, the patch
+and Canary's history) found it matches Canary on the host render target path and no blocker.
+Known differences, all minor:
+- Not covered: the fragment shader interlock path (`--render_target_path_vulkan=fsi`, which
+  the SDK also falls back to by itself without R16G16B16A16_UNORM render targets), whose
+  resolves read the EDRAM buffer directly and still copy gamma bits, and the D3D12 backend.
+  Canary decodes in the resolve shaders, which the SDK ships as prebuilt SPIR-V. So FSI-vs-host
+  comparisons now differ on gamma-source resolves.
+- Precision: the linear values pass through the 8-bit EDRAM layout, so a gamma-source resolve
+  into a wider format gets 8-bit linear steps (Canary decodes to 10-bit codes). Gamma targets
+  kept as UNORM16 are dumped as round(255 x linear), skipping the PWL quantization the EDRAM
+  would apply: -2 to +1 of 255 from Canary for about 41% of values.
+- Tiles under a gamma-source resolve owned by host render targets of other 32bpp formats are
+  still copied raw (Canary would decode whatever bits the EDRAM holds).
+The other half of 2ddc5ef (texture fetch scaling of unsigned-biased components) is not part of
+0041.
 
 ## Dot products: overflow is QNaN (0025)
 

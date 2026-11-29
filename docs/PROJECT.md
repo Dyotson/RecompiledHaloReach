@@ -434,6 +434,15 @@ Check exact param names in `endpoints.json` before calling.
   clean in two 60 fps runs, and gameplay after the flight works. New tools:
   `REACH_CINEREC` (per-frame records of thread-global blocks and cinematic objects,
   `src/debug/sync_diff.cpp`) and `tools/cinerec.py`. Details: `docs/rendering.md`.
+- 2026-11-29: **White flash when the pause menu opens and closes (SDK patch 0041).** In the
+  campaign and in Firefight the picture faded through a bright white haze for about 0.2 s on
+  opening and closing the pause menu. The game cross-fades a captured copy of the frame, and
+  that copy went through three resolves of a `k_8_8_8_8_GAMMA` render target; the SDK's resolves
+  copied the PWL gamma bits where the Xenos gives linear colors (Xenia Canary 2ddc5ef), so each
+  pass encoded the colors once more (the washed frames are the paused frame after exactly three
+  extra encodes). 0041 makes the dumps for a gamma-source resolve linear. Flash gone, normal
+  frames unchanged; `--vulkan_resolve_gamma_to_linear=false` brings it back. Details:
+  `docs/sdk_patches.md`. Tested on Linux (RTX 5070) only.
 
 ## Debugging recipes
 
