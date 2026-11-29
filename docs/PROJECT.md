@@ -468,8 +468,6 @@ Check exact param names in `endpoints.json` before calling.
   about 12-13 s after the button); by the listings that path passes by itself, and the hook would
   catch a loop there too, but it has not been seen in this build. Not run: co-op, System Link,
   split screen, Firefight, Forge, Theater (by the listings the hook only watches there).
-</content>
-</invoke>
 
 ## Debugging recipes
 
