@@ -434,6 +434,21 @@ Check exact param names in `endpoints.json` before calling.
   clean in two 60 fps runs, and gameplay after the flight works. New tools:
   `REACH_CINEREC` (per-frame records of thread-global blocks and cinematic objects,
   `src/debug/sync_diff.cpp`) and `tools/cinerec.py`. Details: `docs/rendering.md`.
+- 2026-11-29: **Jumps lost uphill at 60 ticks (`src/hooks/jump_tick_rate.cpp`).** At
+  `frame_rate = 60` a jump while walking up a slope often did nothing: the player rose for a
+  tick and was pulled back onto the slope (5 of 6 uphill jumps on Winter Contingency's first
+  slope; none at 30). The jump switches the biped to biped_airborne, and after one physics
+  step biped_airborne's next-state check goes back to biped_ground if a Havok contact point
+  survived; Havok keeps a contact while the gap is under a fixed tolerance (0.0328 units), and
+  one step opens about 0.06 at 30 ticks but 0.03 at 60. Above 30 ticks the hook passes the
+  game's own "just jumped" flag (it skips the ground search) to that check until one tick
+  after the first 1/30 s of a jump, so the first ground check comes after 0.05 s of flight at
+  60 (30 ticks check after 1/30 s; the extra tick keeps 30's margin, which a steep ramp on
+  Overlook needs). Scripted runs (player positions from `REACH_CINEREC`): uphill arcs back
+  (+0.25/+0.34 above the slope line; 30: +0.21/+0.33), flat and downhill jumps unchanged, two
+  presses 0.12 s apart give one jump as at 30; played by hand, jumps up Overlook's Yard ramp
+  fly as at 30. `REACH_JUMP_AIRBORNE=0` turns it off; 60/60 co-op needs it the same on both
+  machines. Tested on Linux only. Details: `docs/framerate.md`.
 
 ## Debugging recipes
 

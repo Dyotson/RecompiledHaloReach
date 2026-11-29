@@ -3,9 +3,9 @@
 Status: the 45 fps floor is fixed (a 10 ms sleep in the SDK's music player app, below), and
 `frame_rate = 60` in `reach.toml` (or `--frame_rate=60`) runs the game at 60 fps. The game
 ticks at half the display's refresh rate, so at 60 fps it also simulates 60 ticks a second
-(below); the campaign's cinematics needed a fix for that. Network co-op (campaign and
-Firefight) runs at 30 ticks a second on every machine, so players at 30 and 60 fps play
-together in every mode ("Mixed co-op", below). Addresses are in `default.xex` (base
+(below); the campaign's cinematics and jumps up a slope needed fixes for that. Network co-op
+(campaign and Firefight) runs at 30 ticks a second on every machine, so players at 30 and 60
+fps play together in every mode ("Mixed co-op", below). Addresses are in `default.xex` (base
 version); `docs/perf.md` explains the measurements.
 
 ## How Reach paces itself
@@ -542,6 +542,67 @@ game once the tolerances matched.
   objects per dumped tick; `coop2.sh TAG "FLAGS_A" "FLAGS_B"` is a System Link Firefight co-op
   pair (A hosts) with dumps and side-by-side shots; `xexdiff.py`, `objfield.py`,
   `gdbwatch.sh` (a solo game with a gdb write watchpoint on one guest word).
+
+## Jumps lost uphill at 60 ticks (2026-11-29, fixed)
+
+At `frame_rate = 60` a jump while walking up a slope often did nothing (reported 2026-11-25):
+the player rose for a tick and was pulled back onto the slope. Measured on Winter Contingency
+with scripted input and the player's position per frame (`REACH_CINEREC`), from the first
+on-foot moment: standing and walking jumps on flat or downhill ground rise 0.653 units at 60
+and 0.673 at 30, apex after 0.57 s at both (the 3% is the smaller physics step). Walking up
+the open slope at the start (about 17 degrees) and pressing A twice, 30 shows two jump arcs
+(+0.21 and +0.33 above the slope line) and 60 none; over more runs 5 of 6 uphill jumps were
+lost at 60 (the speed up drops on the third tick) and none of 4 at 30.
+
+**Cause.** The jump (`sub_824181F8`, which stores the jump tick in biped +0xA1C and sets the
+vertical speed to 2.30, keeping the horizontal one) switches the biped to biped_airborne at
+once (`sub_823FFA88(state, obj, 1)` at 0x824181B0). Later in the same tick, after one physics
+step, biped_airborne's next-state check (`sub_8241A080`, state descriptor +0x14) runs the
+contact update `sub_823DDC48` with r5 = 0 (0x8241A0A8) and returns 0, biped_ground, if a
+contact point survived the step (0x8241A100-0x8241A114). Havok keeps a contact while the gap is
+under the world's collision tolerance, 0.0328 units (global 0x83850C3C, into `hkpWorldCinfo`
++0x54; unlike the TOI separations above it does not depend on the step). The gap after one step
+is (jump speed - uphill speed) x seconds per tick: about 0.06 at 30 ticks, about 0.03 at 60.
+Back in biped_ground the motion solve (`sub_8212BD98` with r7 = 0 -> `sub_82131D58`) adds a
+fixed ground-adhesion step of 0.468 along the ground normal every tick (no time step) and no
+gravity, so the jump is pulled down.
+
+**Fix** (`src/hooks/jump_tick_rate.cpp`). r5 of the contact update is the game's "just jumped"
+flag: through `sub_823DCA38` and `sub_8253B540` it becomes input flag 0x8 of the character
+query (0x8253B644), which skips the ground search (`sub_82543E40`, 0x82543EAC) and leaves the
+grounded bit clear. biped_ground's own next-state check (`sub_82418A48`) sends it while a tick
+counter of its state (state block +0x1E) times the seconds per tick is under 0.16
+(0x82418A84-0x82418AC0). Above 30 ticks the hook sets it on biped_airborne's check while fewer
+than rate/30 ticks have passed since the jump tick: at 60, the checks of the jump's own tick
+(game time advances after the tick's physics step and post-update, 0x82122CFC, so that check
+sees 0 ticks since the jump) and of the next one. The first ground check then comes after 1/30 s
+plus one tick of flight (0.05 s at 60), where 30 ticks check after 1/30 s. The extra tick keeps
+30's margin: two 1/60 s steps open slightly less of a gap than one 1/30 s step (gravity acts
+between them), and on a slope where 30 only just clears the tolerance that decides the jump
+(Overlook, below). It applies to bipeds with movement mode 1 (+0xA52), AI included; at 30 ticks
+nothing changes, and `REACH_JUMP_AIRBORNE=0` turns it off for comparisons.
+
+**Results** (2026-11-29). Scripted runs on Winter Contingency: uphill arcs +0.25 and +0.34 at
+60 (30: +0.21 and +0.33); flat and downhill, 8 of 8 jumps rise 0.653; two presses 0.12 s apart
+(twice walking up, twice sprinting up) give one jump each time, as at 30, where without the fix
+3 of 4 gave two (the first jump lost, the second press jumping again from the ground). Overlook's
+steep grated ramp in the Yard (about 30 degrees; Firefight, played by hand with a logging build
+of the hook): at 30 every jump flies; at 60 with the first check at exactly 1/30 s, the first
+form of this fix, that check still found the ramp and every jump was lost (vertical speed 2.23 to
+0.54 in five ticks of biped_ground); with the check one tick later all 10 jumps flew, about 0.5 s
+each, as at 30. The 1/30 s form also lost one Winter Contingency jump pressed while sliding down
+a steep rock face and gave two jumps in 1 of 4 double presses. After the first check, the
+airborne check runs every 1/60 s for the rest of the flight, twice as often as at 30, so it may
+still catch a contact that 30 steps past (not seen in these runs).
+
+A first version gave the biped the airborne motion solve in biped_ground for the rise
+(`sub_82417D70`, r7 = 1). It fixed the uphill arcs too, but left the biped in biped_ground in
+the air for about 0.2 s with the ground rules running (ground events; by the code review a
+second press could jump again), so it was replaced.
+
+Co-op at 60 ticks (`REACH_SYNC_TICKS30=0`) needs the same build and the same
+`REACH_JUMP_AIRBORNE` on every machine. Default co-op runs at 30 ticks, where the hook does
+nothing.
 
 ## 120 and 144 fps (2026-10-12, paused)
 
